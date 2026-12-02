@@ -41,6 +41,8 @@ func (l *webSocketListener) Close() {
 
 func (l *webSocketListener) Listen(conn *websocket.Conn) error {
 	defer conn.Close()
+	// Handlers run concurrently: they write through one lock per connection
+	writer := newSafeConn(conn)
 	for {
 		msgType, data, err := conn.ReadMessage()
 		if err != nil {
@@ -69,7 +71,7 @@ func (l *webSocketListener) Listen(conn *websocket.Conn) error {
 		}
 		ctx := context.Background()
 		ctx = context.WithValue(ctx, "msg_id", msg.MsgID)
-		ctx = context.WithValue(ctx, "connection", conn)
+		ctx = context.WithValue(ctx, "connection", writer)
 		go handler(ctx, msg.Data)
 	}
 }
