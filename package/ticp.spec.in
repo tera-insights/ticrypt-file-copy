@@ -1,0 +1,65 @@
+# The ticp binary is built from source with cgo (the recovery database is SQLite).
+# Built on the oldest Enterprise Linux release in use, it runs on the newer ones too
+# (`make rpm-container`, EL 8 by default). Needs `go` on the PATH of the build.
+
+# Go binaries carry no separate debug information to package
+%global debug_package %{nil}
+
+Name:           ticp
+Version:        @VERSION@
+Release:        1.el
+Summary:        tiCrypt file copy daemon: copies drive files between storage pools
+Vendor:         Tera Insights, LLC
+License:        Proprietary
+URL:            https://github.com/tera-insights/ticrypt-file-copy
+Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  gcc
+# The systemd macros (in systemd on EL 8, in systemd-rpm-macros on EL 9 and later)
+BuildRequires:  /usr/lib/rpm/macros.d/macros.systemd
+%{?systemd_requires}
+
+%description
+ticp copies large files fast, reading and writing at the same time through
+page-aligned buffers. As a daemon it takes copy requests over a websocket on
+localhost:4242: the tiCrypt VM service sends it the drive files to copy when a
+drive is copied or moved to another storage pool (with
+ticrypt.vm.copy-utility.enabled = true). The service runs as root, since drive
+files belong to root, and starts when the package is installed.
+
+%prep
+%setup -q
+
+%build
+CGO_ENABLED=1 go build -trimpath -tags no_openssl -o ticp .
+
+%install
+install -D -m 0755 ticp %{buildroot}%{_bindir}/ticp
+install -D -m 0644 package/ticp.service %{buildroot}%{_unitdir}/ticp.service
+install -D -m 0644 config/ticp.conf %{buildroot}%{_sysconfdir}/ticp/ticp.conf
+install -d -m 0700 %{buildroot}%{_sharedstatedir}/ticp
+
+%post
+%systemd_post ticp.service
+# A new install starts the daemon at once and at every boot; upgrades restart it (%postun)
+if [ $1 -eq 1 ]; then
+    systemctl enable --now ticp.service >/dev/null 2>&1 || :
+fi
+
+%preun
+%systemd_preun ticp.service
+
+%postun
+%systemd_postun_with_restart ticp.service
+
+%files
+%doc README.md
+%{_bindir}/ticp
+%{_unitdir}/ticp.service
+%dir %{_sysconfdir}/ticp
+%config(noreplace) %{_sysconfdir}/ticp/ticp.conf
+%dir %attr(0700, root, root) %{_sharedstatedir}/ticp
+
+%changelog
+* Wed Dec 02 2026 Thomas Samant <thomas@terainsights.com> - 1.0.0-1.el
+- New: ticp as an RPM. Installs /usr/bin/ticp, the ticp systemd service (root, restarted when it fails, started on install) and /etc/ticp/ticp.conf, which lets the tiCrypt VM service on the same host connect. Its recovery database is in /var/lib/ticp.
