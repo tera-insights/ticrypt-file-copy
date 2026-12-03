@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/gorilla/websocket"
 	"github.com/tera-insights/ticrypt-file-copy/copy"
@@ -17,7 +18,27 @@ type daemon struct {
 	allowed_hosts []string
 	port          string
 	listener      *webSocketListener
-	processes     map[string]*copy.Copier
+
+	// The copies running now, by the ID the client gave the copy request (msg_id: the
+	// backend's transfer ID). Handlers run concurrently, so mu guards the map and the
+	// progress kept in it.
+	mu        sync.Mutex
+	processes map[string]*process
+}
+
+// A running copy and the last progress it reported
+type process struct {
+	copier *copy.Copier
+	last   copy.Progress
+}
+
+// progressMessage is the progress of a copy, as the client reads it
+func progressMessage(msgID string, p copy.Progress) message {
+	return message{
+		MsgID: msgID,
+		Event: "progress",
+		Data:  json.RawMessage(fmt.Sprintf(`{"bytesWritten": %d, "totalBytes": %d}`, p.BytesWritten, p.TotalBytes)),
+	}
 }
 
 func NewDaemon(port string, allowed_hosts []string) *daemon {
@@ -25,14 +46,26 @@ func NewDaemon(port string, allowed_hosts []string) *daemon {
 		port:          port,
 		listener:      newWebSocketListener(),
 		allowed_hosts: allowed_hosts,
-		processes:    make(map[string]*copy.Copier),
+		processes:     make(map[string]*process),
 	}
 	return daemon
 }
 
 func (d *daemon) Start() error {
+	d.registerHandlers()
+
+	addr := flag.String("addr", "localhost:4242", "http service address")
+	err := http.ListenAndServe(*addr, httpHandler(d))
+	if err != nil {
+		log.Fatal("ListenAndServe: ", err)
+	}
+	fmt.Println("Shutting Down Deamon")
+	return nil
+}
+
+func (d *daemon) registerHandlers() {
 	d.listener.Register("copy", func(ctx context.Context, data json.RawMessage) {
-		conn := ctx.Value("connection").(*websocket.Conn)
+		conn := ctx.Value("connection").(*safeConn)
 		MsgID := ctx.Value("msg_id").(string)
 		var copyMsg struct {
 			SourceFilepath      string `json:"sourceFilepath"`
@@ -43,19 +76,6 @@ func (d *daemon) Start() error {
 			log.Printf("error unmarshalling copy message: %s\n", err.Error())
 			return
 		}
-		progress := make(chan copy.Progress)
-		go func() {
-			for p := range progress {
-				err := conn.WriteJSON(message{
-					MsgID: MsgID,
-					Event: "progress",
-					Data:  json.RawMessage(fmt.Sprintf(`{"bytesWritten": %d, "totalBytes": %d}`, p.BytesWritten, p.TotalBytes)),
-				})
-				if err != nil {
-					log.Printf("error writing progress: %s\n", err.Error())
-				}
-			}
-		}()
 		if copyMsg.SourceFilepath == "" || copyMsg.DestinationFilePath == "" {
 			err := conn.WriteMessage(websocket.TextMessage, []byte("sourceFilepath and destinationFilePath are required"))
 			if err != nil {
@@ -63,9 +83,29 @@ func (d *daemon) Start() error {
 			}
 			return
 		}
+		progress := make(chan copy.Progress)
 		copier := copy.NewCopier(copyMsg.SourceFilepath, copyMsg.DestinationFilePath, copyMsg.ChunkSize, progress)
-		d.processes[copier.CopyID] = copier
-		defer delete(d.processes, copier.CopyID)
+		// Listed (and its progress kept) before the copy starts
+		running := &process{copier: copier}
+		d.mu.Lock()
+		d.processes[MsgID] = running
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			delete(d.processes, MsgID)
+			d.mu.Unlock()
+		}()
+		go func() {
+			for p := range progress {
+				d.mu.Lock()
+				running.last = p
+				d.mu.Unlock()
+				err := conn.WriteJSON(progressMessage(MsgID, p))
+				if err != nil {
+					log.Printf("error writing progress: %s\n", err.Error())
+				}
+			}
+		}()
 
 		err := copier.Copy(copy.Read, copy.Write)
 		if err != nil {
@@ -74,7 +114,7 @@ func (d *daemon) Start() error {
 	})
 
 	d.listener.Register("benchmark", func(ctx context.Context, data json.RawMessage) {
-		conn := ctx.Value("connection").(*websocket.Conn)
+		conn := ctx.Value("connection").(*safeConn)
 		MsgID := ctx.Value("msg_id").(string)
 		var copyMsg struct {
 			SourceFilepath      string `json:"sourceFilepath"`
@@ -125,7 +165,7 @@ func (d *daemon) Start() error {
 	})
 
 	d.listener.Register("ping", func(ctx context.Context, data json.RawMessage) {
-		conn := ctx.Value("connection").(*websocket.Conn)
+		conn := ctx.Value("connection").(*safeConn)
 		err := conn.WriteMessage(websocket.TextMessage, data)
 		if err != nil {
 			log.Printf("error writing pong: %s\n", err.Error())
@@ -133,7 +173,7 @@ func (d *daemon) Start() error {
 	})
 
 	d.listener.Register("stop", func(ctx context.Context, data json.RawMessage) {
-		conn := ctx.Value("connection").(*websocket.Conn)
+		conn := ctx.Value("connection").(*safeConn)
 		d.Close()
 		err := conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 		if err != nil {
@@ -141,72 +181,80 @@ func (d *daemon) Start() error {
 		}
 	})
 
+	// The IDs of the running copies (the msg_id of each copy request), as {"processes": [...]}
 	d.listener.Register("list", func(ctx context.Context, data json.RawMessage) {
-		conn := ctx.Value("connection").(*websocket.Conn)
-		var processes []struct {
-			CopyID              string `json:"copy_id"`
-			SourceFilepath      string `json:"sourceFilepath"`
-			DestinationFilePath string `json:"destinationFilePath"`
+		conn := ctx.Value("connection").(*safeConn)
+		d.mu.Lock()
+		ids := make([]string, 0, len(d.processes))
+		for id := range d.processes {
+			ids = append(ids, id)
 		}
+		d.mu.Unlock()
 
-		for copyID := range d.processes {
-			processes = append(processes, struct {
-				CopyID              string `json:"copy_id"`
-				SourceFilepath      string `json:"sourceFilepath"`
-				DestinationFilePath string `json:"destinationFilePath"`
-			}{
-				CopyID:              copyID,
-				SourceFilepath:      d.processes[copyID].SourceFilepath,
-				DestinationFilePath: d.processes[copyID].DestinationFilePath,
-			})
+		list, err := json.Marshal(struct {
+			Processes []string `json:"processes"`
+		}{ids})
+		if err != nil {
+			log.Printf("error encoding list: %s\n", err.Error())
+			return
 		}
-
-		err := conn.WriteJSON(message{
+		err = conn.WriteJSON(message{
 			MsgID: ctx.Value("msg_id").(string),
 			Event: "list",
-			Data:  json.RawMessage(fmt.Sprintf(`{"processes": %v}`, processes)),
+			Data:  list,
 		})
 		if err != nil {
 			log.Printf("error writing list: %s\n", err.Error())
 		}
 	})
 
+	// The last progress of a running copy, {"transferID": <msg_id of its copy request>}. The copy
+	// goes on reporting its progress by itself; this does not read its progress channel, which
+	// would take reports away from that.
 	d.listener.Register("progress", func(ctx context.Context, data json.RawMessage) {
-		conn := ctx.Value("connection").(*websocket.Conn)
-		copyID := string(data)
-		copier, ok := d.processes[copyID]
-		if !ok {
+		conn := ctx.Value("connection").(*safeConn)
+		var request struct {
+			TransferID string `json:"transferID"`
+		}
+		if err := json.Unmarshal(data, &request); err != nil || request.TransferID == "" {
+			// Also accepted: the ID alone, as a JSON string
+			var id string
+			if json.Unmarshal(data, &id) != nil {
+				id = string(data)
+			}
+			request.TransferID = id
+		}
+
+		d.mu.Lock()
+		running, ok := d.processes[request.TransferID]
+		var last copy.Progress
+		if ok {
+			last = running.last
+		}
+		d.mu.Unlock()
+
+		// Before its first report a copy has no size yet, and 0 of 0 bytes would read as done
+		if !ok || last.TotalBytes == 0 {
 			err := conn.WriteMessage(websocket.TextMessage, []byte("copy not found"))
 			if err != nil {
 				log.Printf("error writing copy not found: %s\n", err.Error())
 			}
 			return
 		}
-
-		go func() {
-			for p := range copier.Progress {
-				err := conn.WriteJSON(message{
-					MsgID: ctx.Value("msg_id").(string),
-					Event: "progress",
-					Data:  json.RawMessage(fmt.Sprintf(`{"bytesWritten": %d, "totalBytes": %d}`, p.BytesWritten, p.TotalBytes)),
-				})
-				if err != nil {
-					log.Printf("error writing progress: %s\n", err.Error())
-				}
-			}
-		}()
+		err := conn.WriteJSON(progressMessage(request.TransferID, last))
+		if err != nil {
+			log.Printf("error writing progress: %s\n", err.Error())
+		}
 	})
 
 	// Ability to cancel a copy
+}
 
-	http.HandleFunc("/ws", d.Serve)
-	addr := flag.String("addr", "localhost:4242", "http service address")
-	err := http.ListenAndServe(*addr, nil)
-	if err != nil {
-		log.Fatal("ListenAndServe: ", err)
-	}
-	fmt.Println("Shutting Down Deamon")
-	return nil
+// httpHandler serves the daemon's websocket at /ws
+func httpHandler(d *daemon) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", d.Serve)
+	return mux
 }
 
 func (d *daemon) Close() {
