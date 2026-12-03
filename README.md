@@ -32,30 +32,54 @@ We tried to use DirectIO but as explained in this thread, we were getting much w
 https://github.com/ncw/directio/issues/2
 
 ## Configuration
-The configuration file is located at `/var/lib/ticp/ticp.toml`. The configuration file is in TOML format. The configuration file has the following options:
+The daemon reads `/etc/ticp/ticp.conf` (TOML). Without it, it uses defaults that allow only "localhost", which never
+matches a connection's address, so the RPM installs this file:
 
 ```toml
 [server]
-# Host IP's to allow connections from
-allowed_hosts = ["127.0.0.1"]
-# Port to listen for tcp connections on
+# Addresses that may connect, as IP addresses: the tiCrypt VM service on this host connects from 127.0.0.1.
+allowed_hosts = ["127.0.0.1", "localhost"]
+# Not read yet: the daemon listens on localhost:4242
 port = "4242"
 
 [storage]
-# Path to the database file
+# The recovery database (path/db), used by "ticp recover" and when the daemon starts
 db = "ticp.db"
-path = "/home/vishisht"
+path = "/var/lib/ticp"
 
 [copy]
-# in MB
+# Default chunk size, in MB
 chunk_size = 4
 ```
 
+## Install (RPM)
+On the host that runs the tiCrypt VM service (`ticrypt-vm`), from the backend's RPM repository:
+
+```sh
+dnf install ticp
+```
+
+This installs `/usr/bin/ticp`, `/etc/ticp/ticp.conf` and the `ticp` systemd service, and starts the service (as root,
+since drive files belong to root; it is restarted when it fails). Then set `ticrypt.vm.copy-utility.enabled = true` in
+the VM service's configuration and restart `ticrypt-vm`: copying a drive to another pool and moving it there use ticp.
+
+## Packaging
+The RPM's version is `current_version` in `.bumpversion.toml`; add a `%changelog` entry for it to
+`package/ticp.spec.in` first.
+
+```sh
+make rpm-container                 # builds build/rpms/ticp-<version>-1.el.x86_64.rpm in a Rocky Linux 8 container
+make sign GPG_NAME=<key>           # signs it with the backend's RPM key
+make publish                       # copies it to the backend's RPM repository and refreshes the metadata
+```
+
+`make rpm-container` needs podman or docker on an x86_64 host, and internet access (Go and the Go modules). The
+binary is built with cgo (SQLite), so it is built on EL 8, the oldest release in use; it runs on EL 9 and 10 too.
 
 ## Build
 ```make build```
 
-## Install
+## Install from source
 ```make install```
 
 ## Usage

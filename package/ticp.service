@@ -1,0 +1,16 @@
+[Unit]
+Description=tiCrypt file copy daemon (ticp)
+Documentation=https://github.com/tera-insights/ticrypt-file-copy
+After=network.target
+
+[Service]
+Type=simple
+# Root: it reads and writes the drive files of the storage pools, which belong to root
+ExecStart=/usr/bin/ticp start-daemon
+WorkingDirectory=/var/lib/ticp
+# The tiCrypt VM service reconnects by itself; a copy that was running is retried or stopped by it
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
